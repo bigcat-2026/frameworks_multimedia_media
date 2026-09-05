@@ -48,6 +48,14 @@
  * Pre-processor Definitions
  ****************************************************************************/
 
+#ifndef CONFIG_MEDIA_GRAPH_SIZE_MAX
+#  define CONFIG_MEDIA_GRAPH_SIZE_MAX 1024
+#endif
+
+#ifndef CONFIG_MEDIA_SERVER_CONFIG_PATH
+#  define CONFIG_MEDIA_SERVER_CONFIG_PATH "/etc/media/"
+#endif
+
 #define MAX_GRAPH_SIZE CONFIG_MEDIA_GRAPH_SIZE_MAX
 #define MAX_POLL_FILTERS 32
 #define MAX_LINKS 10
@@ -255,6 +263,9 @@ static int audio_graph_load(MediaGraphPriv* priv, char* conf)
     if (!priv->graph)
         return -ENOMEM;
 
+    priv->graph->thread_type = 0;
+    priv->graph->nb_threads = 1;
+
     ret = avfilter_graph_parse2(priv->graph, graph_desc, &input, &output);
     if (ret < 0) {
         MEDIA_ERR("%s, media graph parse error\n", __func__);
@@ -338,12 +349,13 @@ static int audio_graph_load(MediaGraphPriv* priv, char* conf)
         AVFilterContext* filter = priv->graph->filters[fd];
 
         if ((filter->filter->flags & AVFILTER_FLAG_SUPPORT_POLL) != 0) {
-            priv->pollfts[priv->pollftn++] = filter;
-            if (priv->pollftn > MAX_POLL_FILTERS) {
+            if (priv->pollftn >= MAX_POLL_FILTERS) {
                 MEDIA_ERR("%s, media graph too many pollfds\n", __func__);
                 ret = -EINVAL;
                 goto out;
             }
+
+            priv->pollfts[priv->pollftn++] = filter;
         }
     }
 
@@ -471,6 +483,88 @@ static int audio_graph_queue_command(MediaGraphPriv* priv, AVFilterContext* filt
     return ret;
 }
 
+static bool audio_graph_filter_supports_command(const AVFilterContext* filter,
+    const char* cmd)
+{
+    const char* name;
+
+    if (!filter || !filter->filter || !filter->filter->name || !cmd)
+        return false;
+
+    name = filter->filter->name;
+
+    if (!strcmp(cmd, "link")) {
+        /* Only forward link to capture sources and graph pass-through
+         * filters.  Filters such as abufsrc and amixsrc parse link
+         * arguments that belong to the sink and must not receive them.
+         */
+        return !strcmp(name, "alsasrc") || !strcmp(name, "adevsrc")
+            || !strcmp(name, "tinycomprsrc") || !strcmp(name, "anxsrc")
+            || !strcmp(name, "asubgraph");
+    }
+
+    if (!strcmp(cmd, "unlink")) {
+        return !strcmp(name, "alsasrc") || !strcmp(name, "adevsrc")
+            || !strcmp(name, "tinycomprsrc") || !strcmp(name, "anxsrc");
+    }
+
+    return false;
+}
+
+static int audio_graph_forward_upstream(AVFilterContext* filter,
+    const char* cmd, const char* arg)
+{
+    int first_err = 0;
+    int ret;
+    int i;
+
+    if (!filter || !cmd)
+        return 0;
+
+    for (i = 0; i < filter->nb_inputs; i++) {
+        AVFilterLink* inlink = filter->inputs[i];
+        AVFilterContext* src;
+        const char* fwd_arg = arg;
+        char link_arg[32];
+
+        if (!inlink || !inlink->src)
+            continue;
+
+        src = inlink->src;
+
+        /* Walk to the upstream end first so a capture device is closed
+         * before its consumer is unlinked.
+         */
+        ret = audio_graph_forward_upstream(src, cmd, arg);
+        if (ret < 0 && !first_err)
+            first_err = ret;
+
+        if (!audio_graph_filter_supports_command(src, cmd))
+            continue;
+
+        /* anxsrc expects the output link pointer when it is unlinked. */
+        if (!strcmp(cmd, "unlink") && !strcmp(src->filter->name, "anxsrc")) {
+            snprintf(link_arg, sizeof(link_arg), "%p", (void*)inlink);
+            fwd_arg = link_arg;
+        }
+
+        ret = avfilter_process_command(src, cmd, fwd_arg, NULL, 0, 0);
+        if (ret == AVERROR(ENOSYS)) {
+            MEDIA_DEBUG("upstream %s ignores '%s'\n", src->name, cmd);
+            continue;
+        }
+
+        if (ret < 0) {
+            MEDIA_ERR("upstream %s command '%s' failed: %d:%s\n",
+                src->name, cmd, ret, av_err2str(ret));
+            if (!first_err)
+                first_err = ret;
+        }
+    }
+
+    return first_err;
+}
+
 static int audio_graph_dequeue_command(MediaGraphPriv* priv, bool process)
 {
     MediaCommand* cmd = NULL;
@@ -525,9 +619,23 @@ static int audio_graph_dequeue_command(MediaGraphPriv* priv, bool process)
                 MEDIA_ERR("Media graph link error after command '%s': %d:%s\n",
                     cmd->cmd, ret, av_err2str(ret));
         }
-    } else
+
+        if (ret >= 0 && !strcmp(cmd->cmd, "link"))
+            ret = audio_graph_forward_upstream(cmd->filter, cmd->cmd,
+                cmd->arg);
+    } else if (!strcmp(cmd->cmd, "unlink")) {
+        int fwd_err;
+
+        fwd_err = audio_graph_forward_upstream(cmd->filter, cmd->cmd,
+            cmd->arg);
         ret = avfilter_process_command(cmd->filter, cmd->cmd, cmd->arg,
             cmd->res, 0, 0);
+        if (ret >= 0)
+            ret = fwd_err;
+    } else {
+        ret = avfilter_process_command(cmd->filter, cmd->cmd, cmd->arg,
+            cmd->res, 0, 0);
+    }
 
     if (ret >= 0)
         audio_graph_try_touch(priv);
@@ -575,17 +683,20 @@ static int audio_graph_get_pollfds(MediadPlugin* ctx, struct pollfd* fds,
     for (i = 0; i < priv->pollftn; i++) {
         AVFilterContext* filter = priv->pollfts[i];
 
+        if (nfd >= count)
+            return -EINVAL;
+
         ret = audio_graph_queue_command(priv, filter, "get_pollfd", NULL,
             (char*)&fds[nfd], sizeof(struct pollfd) * (count - nfd),
             AV_OPT_SEARCH_CHILDREN);
         if (ret < 0)
             continue;
 
-        while (ret--) {
+        if (ret > count - nfd)
+            return -EINVAL;
+
+        while (ret--)
             cookies[nfd++] = filter;
-            if (nfd > count)
-                return -EINVAL;
-        }
     }
 
     return nfd;
@@ -880,10 +991,25 @@ int audio_graph_open(AVFilterContext** src, const char* stream)
     char stream_name[64] = { 0 };
     int ret;
 
+    if (!src || !stream)
+        return -EINVAL;
+
+    *src = NULL;
+
+    MEDIA_INFO("audio_graph_open request stream=%s\n", stream ? stream : "_");
     ret = media_stub_get_stream_name(stream, stream_name, sizeof(stream_name));
-    if (ret >= 0)
+    if (ret >= 0) {
+        MEDIA_INFO("audio_graph_open resolved stream=%s => %s\n", stream, stream_name);
         stream = stream_name;
-    else {
+    } else {
+        MEDIA_ERR("audio_graph_open stream resolve failed stream=%s ret=%d\n",
+            stream ? stream : "_", ret);
+        goto fail;
+    }
+
+    if (!stream[0]) {
+        MEDIA_ERR("audio_graph_open resolved empty stream name\n");
+        ret = -EINVAL;
         goto fail;
     }
 
@@ -923,6 +1049,9 @@ int audio_graph_start(AVFilterContext* src, int format, int sample_rate, int cha
         MEDIA_ERR("%s link failed ret:%d\n", src->name, ret);
         return ret;
     }
+
+    MEDIA_INFO("graph start src=%s fmt=%d rate=%d ch=%d\n",
+               src->name, format, sample_rate, channels);
 
     return 0;
 }

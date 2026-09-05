@@ -23,6 +23,7 @@
  ****************************************************************************/
 
 #include <errno.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <netpacket/rpmsg.h>
 #include <poll.h>
@@ -31,6 +32,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -92,7 +94,7 @@ static int media_server_create_notify(struct media_server_priv* priv, media_parc
     key = media_parcel_read_string(parcel);
     cpu = media_parcel_read_string(parcel);
 
-    if (key == NULL)
+    if (key == NULL || cpu == NULL)
         return -EINVAL;
 
     if (strcmp(cpu, CONFIG_RPMSG_LOCAL_CPUNAME)) {
@@ -260,6 +262,12 @@ static int media_server_listen(struct media_server_priv* priv, int family)
     int fd;
     int len;
 
+    memset(&local_addr, 0, sizeof(local_addr));
+    memset(&rpmsg_addr, 0, sizeof(rpmsg_addr));
+#if CONFIG_MEDIA_SERVER_PORT >= 0
+    memset(&in_addr, 0, sizeof(in_addr));
+#endif
+
     fd = socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0)
         return -errno;
@@ -292,14 +300,86 @@ static int media_server_listen(struct media_server_priv* priv, int family)
         len = sizeof(struct sockaddr_rpmsg);
     }
 
-    if (bind(fd, addr, len) < 0)
-        return -errno;
+    if (bind(fd, addr, len) < 0) {
+        int errcode = errno;
 
-    if (listen(fd, MEDIA_SERVER_MAXCONN) < 0)
-        return -errno;
+        if (family == PF_LOCAL)
+            MEDIA_ERR("media_server bind local failed path=%s errno=%d\n",
+                local_addr.sun_path, errcode);
+        else if (family == AF_INET)
+            MEDIA_ERR("media_server bind inet failed port=%d errno=%d\n",
+                CONFIG_MEDIA_SERVER_PORT, errcode);
+        else
+            MEDIA_ERR("media_server bind rpmsg failed name=%s cpu=%s errno=%d\n",
+                rpmsg_addr.rp_name, CONFIG_RPMSG_LOCAL_CPUNAME, errcode);
+
+        if (family == PF_LOCAL)
+            priv->local_fd = -1;
+        else if (family == AF_INET) {
+#if CONFIG_MEDIA_SERVER_PORT >= 0
+            priv->inet_fd = -1;
+#endif
+        } else
+            priv->rpmsg_fd = -1;
+
+        close(fd);
+        return -errcode;
+    }
+
+    if (family == PF_LOCAL)
+        MEDIA_INFO("media_server listen local path=%s\n", local_addr.sun_path);
+    else if (family == AF_INET)
+        MEDIA_INFO("media_server listen inet port=%d\n", CONFIG_MEDIA_SERVER_PORT);
+    else
+        MEDIA_INFO("media_server listen rpmsg name=%s cpu=%s\n",
+            rpmsg_addr.rp_name, rpmsg_addr.rp_cpu);
+
+    if (listen(fd, MEDIA_SERVER_MAXCONN) < 0) {
+        int errcode = errno;
+
+        MEDIA_ERR("media_server listen failed family=%d errno=%d\n",
+            family, errcode);
+
+        if (family == PF_LOCAL)
+            priv->local_fd = -1;
+        else if (family == AF_INET) {
+#if CONFIG_MEDIA_SERVER_PORT >= 0
+            priv->inet_fd = -1;
+#endif
+        } else
+            priv->rpmsg_fd = -1;
+
+        close(fd);
+        return -errcode;
+    }
 
     return 0;
 }
+
+#ifdef CONFIG_NET_LOCAL
+static void media_server_make_vfs_path(const char* path)
+{
+    char buf[PATH_MAX];
+    char* p;
+
+    if (!path || path[0] != '/')
+        return;
+
+    strlcpy(buf, path, sizeof(buf));
+    for (p = buf + 1; *p; p++) {
+        if (*p != '/')
+            continue;
+
+        *p = '\0';
+        if (mkdir(buf, 0755) < 0 && errno != EEXIST)
+            MEDIA_WARN("mkdir %s failed errno=%d\n", buf, errno);
+        *p = '/';
+    }
+
+    if (mkdir(buf, 0755) < 0 && errno != EEXIST)
+        MEDIA_WARN("mkdir %s failed errno=%d\n", buf, errno);
+}
+#endif
 
 /****************************************************************************
  * Public Functions
@@ -309,14 +389,23 @@ static int media_server_init(MediadPlugin* ctx)
     struct media_server_priv* priv = ctx->priv;
     int ret1 = -1, ret2 = -1, ret3 = -1;
 
+#ifdef CONFIG_NET_LOCAL
+    media_server_make_vfs_path(CONFIG_NET_LOCAL_VFS_PATH);
     ret1 = media_server_listen(priv, PF_LOCAL);
+#endif
+#ifdef CONFIG_NET_RPMSG
     ret2 = media_server_listen(priv, AF_RPMSG);
+#endif
 #if CONFIG_MEDIA_SERVER_PORT >= 0
     ret3 = media_server_listen(priv, AF_INET);
 #endif
 
-    if (ret1 < 0 && ret2 < 0 && ret3 < 0)
+    if (ret1 < 0 && ret2 < 0 && ret3 < 0) {
+        MEDIA_ERR("listen init failed local=%d rpmsg=%d inet=%d\n", ret1, ret2, ret3);
         return -EINVAL;
+    }
+
+    MEDIA_INFO("listen init result local=%d rpmsg=%d inet=%d\n", ret1, ret2, ret3);
 
     return 0;
 }
@@ -358,18 +447,27 @@ static int media_server_get_pollfds(MediadPlugin* ctx, struct pollfd* fds, void*
         return -EINVAL;
 
     if (priv->local_fd > 0) {
+        if (i >= count)
+            return -EINVAL;
+
         fds[i].fd = priv->local_fd;
         fds[i].events = POLLIN;
         conns[i++] = NULL;
     }
 
     if (priv->rpmsg_fd > 0) {
+        if (i >= count)
+            return -EINVAL;
+
         fds[i].fd = priv->rpmsg_fd;
         fds[i].events = POLLIN;
         conns[i++] = NULL;
     }
 #if CONFIG_MEDIA_SERVER_PORT >= 0
     if (priv->inet_fd > 0) {
+        if (i >= count)
+            return -EINVAL;
+
         fds[i].fd = priv->inet_fd;
         fds[i].events = POLLIN;
         conns[i++] = NULL;
@@ -377,11 +475,12 @@ static int media_server_get_pollfds(MediadPlugin* ctx, struct pollfd* fds, void*
 #endif
     for (j = 0; j < MEDIA_SERVER_MAXCONN; j++) {
         if (priv->conns[j].tran_fd > 0) {
+            if (i >= count)
+                return -EINVAL;
+
             fds[i].fd = priv->conns[j].tran_fd;
             fds[i].events = POLLIN;
-            conns[i] = &priv->conns[j];
-            if (++i > count)
-                return -EINVAL;
+            conns[i++] = &priv->conns[j];
         }
     }
 

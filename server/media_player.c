@@ -23,10 +23,12 @@
  ****************************************************************************/
 
 #include <errno.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <netpacket/rpmsg.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -66,6 +68,8 @@
 #define MEDIA_AUDIO_OUTPUT_XRUN (1 << 2)
 
 #define STREAMS_MAX 2
+#define MEDIA_PLAYER_REFILL_BATCH 128
+#define MEDIA_PLAYER_AUDIO_XRUN_RESUME_MIN 64
 
 /****************************************************************************
  * Private Types
@@ -139,6 +143,7 @@ typedef struct MediaPlayerContext {
     int event;
     int cmd_max;
     int state;
+    int input_eof;
     int exit;
     int loop_count;
     int offload;
@@ -177,9 +182,13 @@ typedef struct MediaPlayerContext {
 
     /* audio or video output */
     int audio_output_state;
+    int audio_output_linked;
+    int audio_output_unlink_pending;
     AVFilterContext* audio_output;
     MediaVOutputContext* video_output;
 } MediaPlayerContext;
+
+static int media_player_refill_dat_limit(MediaPlayerContext* ctx, int limit);
 
 typedef struct MediaPlayerPriv {
     MediaPlayerContext ctxs[CONFIG_MEDIA_PLAYER_MAX_CNT];
@@ -209,7 +218,11 @@ static inline int media_player_is_exit(MediaPlayerContext* ctx)
 {
     int is_exit;
     pthread_mutex_lock(&ctx->mutex);
-    is_exit = ctx->exit && (!ctx->audio_output_state || !ctx->audio_stream);
+    is_exit = ctx->exit
+        && (!ctx->audio_stream
+            || (!ctx->audio_output_linked
+                && !ctx->audio_output_unlink_pending
+                && !ctx->audio_output_state));
     pthread_mutex_unlock(&ctx->mutex);
     return is_exit;
 }
@@ -287,7 +300,19 @@ static int media_player_on_event_cb(void* udata, int evt, int64_t args)
     if (evt < 0) {
         MEDIA_INFO("ctx %p received unlink event form audio_output.", ctx);
         pthread_mutex_lock(&ctx->mutex);
-        ctx->audio_output_state = 0;
+        if (ctx->audio_output_unlink_pending > 0) {
+            ctx->audio_output_unlink_pending--;
+
+            /* Only publish the disconnected state once every queued unlink
+             * has completed and no newer link or start is pending.  A stop
+             * followed immediately by a restart queues the new link behind
+             * the old unlink, so the old event must not clear the new state.
+             */
+            if (!ctx->audio_output_unlink_pending
+                && !ctx->audio_output_linked
+                && !(ctx->audio_output_state & MEDIA_AUDIO_OUTPUT_STARTING))
+                ctx->audio_output_state = 0;
+        }
         write(ctx->event_fd, &cnt, sizeof(cnt));
         pthread_mutex_unlock(&ctx->mutex);
         return 0;
@@ -296,6 +321,18 @@ static int media_player_on_event_cb(void* udata, int evt, int64_t args)
     frame = media_player_queue_pop(ctx, AVMEDIA_TYPE_AUDIO);
     if (!frame) {
         pthread_mutex_lock(&ctx->mutex);
+        if (ctx->input_eof) {
+            /* All decoded frames have been consumed by the graph.  Do not
+             * report an underrun at end of stream; let the graph drain its
+             * remaining hardware buffers and wake the player thread to
+             * finish the stream.
+             */
+            if (ctx->state < MEDIA_PLAYER_STATE_STOPPED)
+                write(ctx->event_fd, &cnt, sizeof(cnt));
+            pthread_mutex_unlock(&ctx->mutex);
+            return AVERROR(EAGAIN);
+        }
+
         if (ctx->audio_output_state & MEDIA_AUDIO_OUTPUT_XRUN) {
             pthread_mutex_unlock(&ctx->mutex);
             return AVERROR(EAGAIN);
@@ -307,6 +344,8 @@ static int media_player_on_event_cb(void* udata, int evt, int64_t args)
             MEDIA_INFO("player %s xrun, pause audio output.", ctx->name);
             audio_graph_pause(ctx->audio_output);
         }
+
+        write(ctx->event_fd, &cnt, sizeof(cnt));
 
         pthread_mutex_unlock(&ctx->mutex);
 
@@ -367,6 +406,13 @@ static inline int media_player_dat_available(MediaPlayerContext* ctx)
     if (ctx->state >= MEDIA_PLAYER_STATE_STOPPED)
         return 0;
 
+    if (ctx->input_eof) {
+        if (ctx->state == MEDIA_PLAYER_STATE_PREPARED)
+            return 0;
+
+        return media_player_is_queue_empty(ctx);
+    }
+
     /* As long as one data queue less than nb_queue_max, continue read */
     ret = ((ctx->audio_stream && (media_player_queue_cnt(ctx, AVMEDIA_TYPE_AUDIO) < ctx->audio_stream->nb_queue_max))
         || (ctx->video_stream && (media_player_queue_cnt(ctx, AVMEDIA_TYPE_VIDEO) < ctx->video_stream->nb_queue_max)));
@@ -389,6 +435,14 @@ static AVFrame* media_player_queue_pop(MediaPlayerContext* ctx, int type)
     }
     pthread_mutex_unlock(&ctx->mutex);
     return frame;
+}
+
+static int media_player_audio_xrun_resume_threshold(OutputStream* stream)
+{
+    if (!stream || stream->nb_queue_max <= 0)
+        return INT_MAX;
+
+    return FFMIN(stream->nb_queue_max, MEDIA_PLAYER_AUDIO_XRUN_RESUME_MIN);
 }
 
 static AVFrame* media_player_queue_peek(MediaPlayerContext* ctx, int type)
@@ -467,6 +521,40 @@ static void media_player_event_cb(MediaPlayerContext* ctx, int event, int result
         media_player_notify_event(ctx, event, result, extra);
 }
 
+static void media_player_stop_audio(MediaPlayerContext* ctx)
+{
+    bool stop_graph = false;
+    int ret;
+
+    pthread_mutex_lock(&ctx->mutex);
+    if (ctx->audio_output && ctx->audio_stream && ctx->audio_output_linked) {
+        ctx->audio_output_linked = 0;
+        ctx->audio_output_unlink_pending++;
+        stop_graph = true;
+    } else {
+        /* No queued link to wait for; either the graph was never linked or
+         * the stop was already requested (for example at completion).
+         */
+        ctx->audio_output_state = 0;
+    }
+    pthread_mutex_unlock(&ctx->mutex);
+
+    if (!stop_graph)
+        return;
+
+    ret = audio_graph_stop(ctx->audio_output);
+    if (ret >= 0)
+        return;
+
+    /* No unlink event will arrive when the command was not queued. */
+    pthread_mutex_lock(&ctx->mutex);
+    if (ctx->audio_output_unlink_pending > 0) {
+        ctx->audio_output_unlink_pending--;
+        ctx->audio_output_state = 0;
+    }
+    pthread_mutex_unlock(&ctx->mutex);
+}
+
 static int media_player_start_audio(MediaPlayerContext* ctx)
 {
     AVCodecContext* codec_ctx;
@@ -491,6 +579,8 @@ static int media_player_start_audio(MediaPlayerContext* ctx)
         ctx);
     if (ret < 0)
         MEDIA_ERR("Failed to start audio graph: %s\n", av_err2str(ret));
+    else
+        ctx->audio_output_linked = 1;
 
 out:
     return ret;
@@ -516,6 +606,7 @@ static int media_player_resume_audio(MediaPlayerContext* ctx, bool xrun)
 static int media_player_queue_push(MediaPlayerContext* ctx, int idx, AVFrame* frame)
 {
     int queued_cnt;
+    bool audio_triggered = false;
     int ret = 0;
 
     if (ctx->streams[idx]->type == AVMEDIA_TYPE_AUDIO)
@@ -533,19 +624,37 @@ static int media_player_queue_push(MediaPlayerContext* ctx, int idx, AVFrame* fr
     }
 
     queued_cnt = ff_framequeue_queued_frames(&ctx->streams[idx]->queue);
-
-    if (queued_cnt == ctx->streams[idx]->nb_queue_max) {
-        if (ctx->audio_output_state & MEDIA_AUDIO_OUTPUT_STARTING) {
-            ctx->audio_output_state &= ~MEDIA_AUDIO_OUTPUT_STARTING;
-            ret = media_player_start_audio(ctx);
-        } else if (ctx->audio_output_state & MEDIA_AUDIO_OUTPUT_XRUN) {
-            ctx->audio_output_state &= ~MEDIA_AUDIO_OUTPUT_XRUN;
-            ret = media_player_resume_audio(ctx, true);
+    if (ctx->streams[idx]->type == AVMEDIA_TYPE_AUDIO
+        && ctx->audio_stream != NULL) {
+        if (queued_cnt >= ctx->streams[idx]->nb_queue_max) {
+            if (ctx->audio_output_state & MEDIA_AUDIO_OUTPUT_STARTING) {
+                ctx->audio_output_state &= ~(MEDIA_AUDIO_OUTPUT_STARTING |
+                                             MEDIA_AUDIO_OUTPUT_XRUN);
+                ret = media_player_start_audio(ctx);
+                audio_triggered = true;
+            } else if (ctx->audio_output_state & MEDIA_AUDIO_OUTPUT_XRUN) {
+                ctx->audio_output_state &= ~MEDIA_AUDIO_OUTPUT_XRUN;
+                MEDIA_INFO("player %s resume, q:%d/%d aframe:%" PRIu32 ".",
+                    ctx->name, queued_cnt, ctx->streams[idx]->nb_queue_max,
+                    ctx->aframe_cnt);
+                ret = media_player_resume_audio(ctx, true);
+                audio_triggered = true;
+            }
+        } else if (queued_cnt >=
+            media_player_audio_xrun_resume_threshold(ctx->audio_stream)) {
+            if (ctx->audio_output_state & MEDIA_AUDIO_OUTPUT_XRUN) {
+                ctx->audio_output_state &= ~MEDIA_AUDIO_OUTPUT_XRUN;
+                MEDIA_INFO("player %s resume, q:%d/%d aframe:%" PRIu32 ".",
+                    ctx->name, queued_cnt, ctx->streams[idx]->nb_queue_max,
+                    ctx->aframe_cnt);
+                ret = media_player_resume_audio(ctx, true);
+                audio_triggered = true;
+            }
         }
-
-        if (ret >= 0)
-            ctx->audio_output_state |= MEDIA_AUDIO_OUTPUT_STARTED;
     }
+
+    if (audio_triggered && ret >= 0)
+        ctx->audio_output_state |= MEDIA_AUDIO_OUTPUT_STARTED;
 
     pthread_mutex_unlock(&ctx->mutex);
     if (ret < 0)
@@ -590,6 +699,18 @@ static int media_player_dec_frame(MediaPlayerContext* ctx, int idx, AVFrame** of
 
     ret = avcodec_receive_frame(ctx->streams[idx]->codec_ctx, frame);
     if (ret < 0) {
+        if (ret != AVERROR(EAGAIN) && ret != AVERROR_EOF &&
+            ctx->streams[idx]->type == AVMEDIA_TYPE_AUDIO) {
+            MEDIA_ERR("audio receive_frame ret=%d codec=%s fmt=%s rate=%d ch=%d max_samples=%" PRId64 " thread=%d frame_size=%d\n",
+                ret,
+                avcodec_get_name(ctx->streams[idx]->codec_ctx->codec_id),
+                av_get_sample_fmt_name(ctx->streams[idx]->codec_ctx->sample_fmt),
+                ctx->streams[idx]->codec_ctx->sample_rate,
+                ctx->streams[idx]->codec_ctx->ch_layout.nb_channels,
+                ctx->streams[idx]->codec_ctx->max_samples,
+                ctx->streams[idx]->codec_ctx->thread_count,
+                ctx->streams[idx]->codec_ctx->frame_size);
+        }
         av_frame_free(&frame);
         return ret;
     }
@@ -628,12 +749,15 @@ static int media_player_dec_frames(MediaPlayerContext* ctx)
         ret = media_player_dec_frame(ctx, i, &frame);
         if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
             continue;
-        else if (ret < 0)
+        else if (ret < 0) {
+            MEDIA_ERR("dec_frames stream=%d fatal ret=%d\n", i, ret);
             return ret;
+        }
 
         ret = media_player_queue_push(ctx, i, frame);
         if (ret < 0) {
             av_frame_free(&frame);
+            MEDIA_ERR("dec_frames stream=%d queue_push ret=%d\n", i, ret);
             return ret;
         }
 
@@ -777,11 +901,11 @@ static int media_player_init_stream(MediaPlayerContext* ctx)
             MEDIA_INFO("Skip stream %d, type %d, disposition %d.\n", i, stream->codecpar->codec_type, stream->disposition);
             continue;
         } else if (stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && !strncmp(ctx->name, "Video", 5)) {
-            av_log(NULL, AV_LOG_ERROR, "%s:%d stream %d, type %d.\n", __func__, __LINE__, i, stream->codecpar->codec_type);
+            MEDIA_INFO("%s stream %d, type %d.\n", __func__, i, stream->codecpar->codec_type);
             ctx->streams[AVMEDIA_TYPE_VIDEO] = stream_out = ctx->video_stream = av_calloc(1, sizeof(OutputStream));
             stream_out->type = AVMEDIA_TYPE_VIDEO;
         } else if (stream->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
-            av_log(NULL, AV_LOG_ERROR, "%s:%d stream %d, type %d.\n", __func__, __LINE__, i, stream->codecpar->codec_type);
+            MEDIA_INFO("%s stream %d, type %d.\n", __func__, i, stream->codecpar->codec_type);
             ctx->streams[AVMEDIA_TYPE_AUDIO] = stream_out = ctx->audio_stream = av_calloc(1, sizeof(OutputStream));
             stream_out->type = AVMEDIA_TYPE_AUDIO;
         }
@@ -792,8 +916,17 @@ static int media_player_init_stream(MediaPlayerContext* ctx)
         stream_out->type = stream->codecpar->codec_type;
         stream_out->index = i;
 
-        if ((tag = av_dict_get(ctx->format_opt, "datqmax", NULL, 0))) {
-            stream_out->nb_queue_max = strtol(tag->value, NULL, 0);
+        if ((tag = av_dict_get(ctx->format_opt, "datqmax", NULL, 0)) ||
+            (tag = av_dict_get(ctx->global_opts, "datqmax", NULL, 0))) {
+            long val = strtol(tag->value, NULL, 0);
+
+            if (val > 0 && val <= INT_MAX) {
+                stream_out->nb_queue_max = (int)val;
+            } else {
+                MEDIA_WARN("Invalid datqmax '%s', use default %d\n",
+                    tag->value, CONFIG_MEDIA_PLAYER_DATA_QUEUE_SIZE);
+                stream_out->nb_queue_max = CONFIG_MEDIA_PLAYER_DATA_QUEUE_SIZE;
+            }
         } else {
             stream_out->nb_queue_max = CONFIG_MEDIA_PLAYER_DATA_QUEUE_SIZE;
         }
@@ -877,8 +1010,50 @@ static int media_player_open_demuxer(MediaPlayerContext* ctx, const char* filena
     const AVInputFormat* iformat = NULL;
     uint32_t seek_point = 0;
     AVDictionaryEntry* tag;
+    bool explicit_format;
+    bool explicit_ch_layout;
+    bool explicit_sample_rate;
+    bool explicit_datqmax;
+    bool is_pcm;
+    const char* ext;
     char* name;
     int ret;
+
+    /* Raw PCM comes either from a .pcm file or from a buffer-mode
+     * unix:/rpmsg: URL generated by media_player_process_cmd().
+     */
+    is_pcm = filename
+        && (!strncmp(filename, "unix:", 5) || !strncmp(filename, "rpmsg:", 6));
+    if (!is_pcm) {
+        ext = filename ? strrchr(filename, '.') : NULL;
+        is_pcm = ext && !av_strcasecmp(ext, ".pcm");
+    }
+    explicit_format = av_dict_get(ctx->format_opt, "format", NULL, 0) != NULL;
+    explicit_ch_layout = av_dict_get(ctx->format_opt, "ch_layout", NULL, 0) != NULL;
+    explicit_sample_rate = av_dict_get(ctx->format_opt, "sample_rate", NULL, 0) != NULL;
+    explicit_datqmax = av_dict_get(ctx->format_opt, "datqmax", NULL, 0) != NULL;
+
+    MEDIA_INFO("ctx %p open_demuxer filename=%s\n", ctx, filename ? filename : "(null)");
+    if (ctx->global_opts)
+        av_dict_copy(&ctx->format_opt, ctx->global_opts, AV_DICT_DONT_OVERWRITE);
+
+    if (!is_pcm) {
+        /* Criteria.txt may describe a raw PCM stream; the format options
+         * must not leak into container probing for regular files.  Other
+         * global options (protocol_map, live_stream, seek_point, ...) still
+         * apply, and per-play options are preserved.  datqmax remains in
+         * global_opts for media_player_init_stream(), so clearing it here
+         * does not disable the queue limit.
+         */
+        if (!explicit_format)
+            av_dict_set(&ctx->format_opt, "format", NULL, 0);
+        if (!explicit_ch_layout)
+            av_dict_set(&ctx->format_opt, "ch_layout", NULL, 0);
+        if (!explicit_sample_rate)
+            av_dict_set(&ctx->format_opt, "sample_rate", NULL, 0);
+        if (!explicit_datqmax)
+            av_dict_set(&ctx->format_opt, "datqmax", NULL, 0);
+    }
 
     if ((tag = av_dict_get(ctx->format_opt, "format", NULL, 0))) {
         iformat = av_find_input_format(tag->value);
@@ -900,8 +1075,6 @@ static int media_player_open_demuxer(MediaPlayerContext* ctx, const char* filena
     ctx->format_ctx->interrupt_callback.opaque = ctx;
     ctx->format_ctx->flags |= AVFMT_FLAG_FAST_SEEK;
 
-    if (ctx->global_opts)
-        av_dict_copy(&ctx->format_opt, ctx->global_opts, 0);
     ctx->protocol_map = NULL;
     if ((tag = av_dict_get(ctx->format_opt, "protocol_map", NULL, 0))) {
         ctx->protocol_map = tag->value;
@@ -910,18 +1083,20 @@ static int media_player_open_demuxer(MediaPlayerContext* ctx, const char* filena
     }
     media_player_map_protocol(ctx, filename, name, MAX_URL_SIZE);
 
+    MEDIA_INFO("ctx %p mapped url %s -> %s.\n", ctx, filename, name);
     MEDIA_INFO("ctx %p url %s start open input.\n", ctx, name);
     ret = avformat_open_input(&ctx->format_ctx, name, iformat, &ctx->format_opt);
     if (ret < 0) {
-        MEDIA_ERR("Failed to avformat_open_input ret %d, %s.\n", ret, av_err2str(ret));
+        MEDIA_ERR("Failed to avformat_open_input ret %d, %s url=%s.\n",
+            ret, av_err2str(ret), name);
         goto out;
     }
 
     MEDIA_INFO("ctx %p open input done.\n", ctx);
-
     ret = avformat_find_stream_info(ctx->format_ctx, NULL);
     if (ret < 0) {
-        MEDIA_ERR("Failed to find stream info ret %d, %s.\n", ret, av_err2str(ret));
+        MEDIA_ERR("Failed to find stream info ret %d, %s url=%s.\n",
+            ret, av_err2str(ret), name);
         goto out;
     }
 
@@ -969,56 +1144,105 @@ static void media_player_notify_finalize(MediaPlayerContext* ctx)
 static int media_player_proc_dat(MediaPlayerContext* ctx)
 {
     int ret;
+
     ret = media_player_dec_frames(ctx);
-    if (ret == AVERROR(EAGAIN)) {
+    if (ret == AVERROR(EAGAIN) && !ctx->input_eof) {
         ret = media_player_read_frame(ctx);
         if (ret == AVERROR_EOF && !ctx->offload) {
             do {
                 ret = media_player_dec_frames(ctx);
             } while (ret == 0);
+
+            if (ret == AVERROR(EAGAIN))
+                ret = AVERROR_EOF;
         }
 
         if (ret == AVERROR_EOF)
             ret = media_player_loop(ctx);
+
+        if (ret == AVERROR_EOF)
+            ctx->input_eof = 1;
     }
 
     if (ret >= 0 || ret == AVERROR_EXIT)
         return ret;
-    else if (ret == AVERROR_EOF) {
-        if (!media_player_is_queue_empty(ctx)) {
 
-            pthread_mutex_lock(&ctx->mutex);
-            if (ctx->audio_output_state & MEDIA_AUDIO_OUTPUT_STARTING) {
-                ctx->audio_output_state &= ~MEDIA_AUDIO_OUTPUT_STARTING;
-                ret = media_player_start_audio(ctx);
-            } else if (ctx->audio_output_state & MEDIA_AUDIO_OUTPUT_XRUN) {
-                ctx->audio_output_state &= ~MEDIA_AUDIO_OUTPUT_XRUN;
-                ret = media_player_resume_audio(ctx, true);
-            }
+    if (!ctx->input_eof) {
+        if (ret == AVERROR(EAGAIN))
+            return ret;
+    } else if (media_player_is_queue_empty(ctx)) {
+        if (ctx->state == MEDIA_PLAYER_STATE_PREPARED)
+            return 0;
 
+        if (ret == AVERROR_EOF || ret == AVERROR(EAGAIN))
+            ret = 0;
+
+        ctx->state = MEDIA_PLAYER_STATE_COMPLETED;
+        media_player_stop_audio(ctx);
+        media_player_event_cb(ctx, MEDIA_EVENT_COMPLETED, ret, NULL);
+    } else if (ret == AVERROR_EOF) {
+        pthread_mutex_lock(&ctx->mutex);
+        if (ctx->audio_output_state & MEDIA_AUDIO_OUTPUT_STARTING) {
+            ctx->audio_output_state &= ~(MEDIA_AUDIO_OUTPUT_STARTING |
+                                         MEDIA_AUDIO_OUTPUT_XRUN);
+            ret = media_player_start_audio(ctx);
             if (ret >= 0)
                 ctx->audio_output_state |= MEDIA_AUDIO_OUTPUT_STARTED;
-
-            pthread_mutex_unlock(&ctx->mutex);
-
-            if (ret < 0) {
-                MEDIA_ERR("audio play/resume failed: %s\n", av_err2str(ret));
-                return ret;
-            }
-        }
-    }
-
-    if (media_player_is_queue_empty(ctx)) {
-        if (ret == AVERROR_EOF)
+        } else if (ctx->audio_output_state & MEDIA_AUDIO_OUTPUT_XRUN) {
+            ctx->audio_output_state &= ~MEDIA_AUDIO_OUTPUT_XRUN;
+            ret = media_player_resume_audio(ctx, true);
+            if (ret >= 0)
+                ctx->audio_output_state |= MEDIA_AUDIO_OUTPUT_STARTED;
+        } else {
+            /* No output transition is needed in PREPARED, STARTED or
+             * PAUSED state.  Keep the queued frames for playback instead
+             * of treating EOF as an audio start/resume failure.
+             */
             ret = 0;
-        ctx->state = MEDIA_PLAYER_STATE_COMPLETED;
-        media_player_event_cb(ctx, MEDIA_EVENT_COMPLETED, ret, NULL);
+        }
+
+        pthread_mutex_unlock(&ctx->mutex);
+
+        if (ret < 0) {
+            MEDIA_ERR("audio play/resume failed: %s\n", av_err2str(ret));
+            return ret;
+        }
     }
 
     if (!ctx->pending_stop)
         return ret;
 
     return media_player_stop(ctx);
+}
+
+static int media_player_refill_dat_limit(MediaPlayerContext* ctx, int limit)
+{
+    uint64_t cnt = 1;
+    int refill_count;
+    int ret = 0;
+
+    for (refill_count = 0; refill_count < limit; refill_count++) {
+        if (!media_player_dat_available(ctx))
+            break;
+
+        ret = media_player_proc_dat(ctx);
+        if (ret < 0)
+            break;
+    }
+
+    /* Only ask the worker loop to continue immediately when the batch limit
+     * was reached with more data still available.  Queue full and EOF are
+     * normal stopping points and must not turn into a self-wakeup loop.
+     */
+    if (refill_count == limit && media_player_dat_available(ctx))
+        write(ctx->event_fd, &cnt, sizeof(cnt));
+
+    return ret;
+}
+
+static int media_player_refill_dat(MediaPlayerContext* ctx)
+{
+    return media_player_refill_dat_limit(ctx, MEDIA_PLAYER_REFILL_BATCH);
 }
 
 static int media_player_seek(MediaPlayerContext* ctx, uint32_t ms, int flush)
@@ -1056,6 +1280,8 @@ static int media_player_seek(MediaPlayerContext* ctx, uint32_t ms, int flush)
     if (ret < 0)
         goto end;
 
+    ctx->input_eof = 0;
+
     for (i = 0; i < STREAMS_MAX; i++) {
         if (media_player_stream_inactive(ctx, i))
             continue;
@@ -1076,17 +1302,26 @@ end:
     return ret;
 }
 
-static void media_player_ctx_init(MediaPlayerContext* ctx)
+static int media_player_ctx_init(MediaPlayerContext* ctx)
 {
     AVDictionaryEntry* tag;
 
     if ((tag = av_dict_get(ctx->global_opts, "cmdqmax", NULL, 0))) {
-        ctx->cmd_max = strtol(tag->value, NULL, 0);
+        long val = strtol(tag->value, NULL, 0);
+
+        if (val > 0 && val <= INT_MAX) {
+            ctx->cmd_max = (int)val;
+        } else {
+            MEDIA_WARN("Invalid cmdqmax '%s', use default %d\n",
+                tag->value, CONFIG_MEDIA_PLAYER_CMD_QUEUE_SIZE);
+            ctx->cmd_max = CONFIG_MEDIA_PLAYER_CMD_QUEUE_SIZE;
+        }
     } else {
-        ctx->cmd_max = CONFIG_MEDIA_RECORDER_DATA_QUEUE_SIZE;
+        ctx->cmd_max = CONFIG_MEDIA_PLAYER_CMD_QUEUE_SIZE;
     }
 
     ctx->state = MEDIA_PLAYER_STATE_STOPPED;
+    ctx->input_eof = 0;
     ctx->aframe_cnt = 0;
     ctx->vframe_cnt = 0;
     ctx->audio_stream = NULL;
@@ -1103,12 +1338,17 @@ static void media_player_ctx_init(MediaPlayerContext* ctx)
     pthread_mutex_init(&ctx->mutex, NULL);
 
     ctx->event_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (ctx->event_fd < 0)
+        return -errno;
+
     ctx->poll_timeout = -1;
 
     ctx->poll_cnt = 0;
     media_player_poll_add(ctx, "media_player",
         media_player_get_pollfd,
         media_player_poll_available);
+
+    return 0;
 }
 
 static void media_player_ctx_release(MediaPlayerContext* ctx)
@@ -1119,10 +1359,15 @@ static void media_player_ctx_release(MediaPlayerContext* ctx)
     ctx->offload = 0;
     ctx->pending_stop = 0;
     ctx->event = 0;
+    ctx->audio_output_state = 0;
+    ctx->audio_output_linked = 0;
+    ctx->audio_output_unlink_pending = 0;
     av_freep(&ctx->audio_stream);
     av_freep(&ctx->video_stream);
-    close(ctx->event_fd);
-    ctx->event_fd = -1;
+    if (ctx->event_fd >= 0) {
+        close(ctx->event_fd);
+        ctx->event_fd = -1;
+    }
     media_player_notify_finalize(ctx);
     media_parcel_deinit(&ctx->parcel);
     pthread_mutex_destroy(&ctx->mutex);
@@ -1134,6 +1379,7 @@ static void media_player_conn_close(MediaPlayerContext* ctx)
     ctx->tran_fd = -EPERM;
     ctx->offset = 0;
     media_parcel_deinit(&ctx->parcel);
+    media_parcel_init(&ctx->parcel);
 }
 
 static void media_player_close(MediaPlayerContext* ctx)
@@ -1180,19 +1426,16 @@ static int media_player_stop(MediaPlayerContext* ctx)
 
     media_player_clear_queue(ctx, MEDIA_PLAYER_DATA_QUEUE_IDX);
 
-    if (ctx->audio_output && ctx->audio_stream)
-        audio_graph_stop(ctx->audio_output);
+    media_player_stop_audio(ctx);
 
     if (ctx->video_output && ctx->video_stream)
         media_video_output_close(&ctx->video_output);
 
     media_player_close_demuxer(ctx);
 
-    pthread_mutex_lock(&ctx->mutex);
-    ctx->audio_output_state = 0;
-    pthread_mutex_unlock(&ctx->mutex);
-
+    ctx->poll_timeout = -1;
     ctx->pending_stop = 0;
+    ctx->input_eof = 0;
     ctx->state = MEDIA_PLAYER_STATE_STOPPED;
 
     media_player_event_cb(ctx, MEDIA_EVENT_STOPPED, 0, NULL);
@@ -1220,8 +1463,10 @@ static int media_player_start(MediaPlayerContext* ctx)
 
     pthread_mutex_lock(&ctx->mutex);
     if (ctx->audio_stream
-        && ff_framequeue_queued_frames(&ctx->audio_stream->queue)
-            >= ctx->audio_stream->nb_queue_max) {
+        && (ff_framequeue_queued_frames(&ctx->audio_stream->queue)
+                >= ctx->audio_stream->nb_queue_max
+            || (ctx->input_eof
+                && ff_framequeue_queued_frames(&ctx->audio_stream->queue) > 0))) {
         if (ctx->state == MEDIA_PLAYER_STATE_PAUSED)
             ret = media_player_resume_audio(ctx, false);
         else
@@ -1259,6 +1504,7 @@ static int media_player_prepare(MediaPlayerContext* ctx, const char* filename)
         goto out;
 
     ctx->interrupt = 0;
+    ctx->input_eof = 0;
 
     ret = media_player_open_demuxer(ctx, filename);
     if (ret < 0) {
@@ -1336,6 +1582,7 @@ static int media_player_volume(MediaPlayerContext* ctx, const char* args, char* 
 static int media_player_send_cmd(MediaPlayerContext* ctx, const int cmd, const void* data, size_t size)
 {
     PlayerCmd *msg, *tmp;
+    uint64_t wakeup = 1;
     int cnt = 0;
 
     msg = av_malloc(sizeof(PlayerCmd) + size);
@@ -1356,6 +1603,7 @@ static int media_player_send_cmd(MediaPlayerContext* ctx, const int cmd, const v
     }
 
     SIMPLEQ_INSERT_TAIL(&ctx->cmd_queue, msg, entry);
+    write(ctx->event_fd, &wakeup, sizeof(wakeup));
 
     return 0;
 }
@@ -1857,11 +2105,12 @@ static void* media_player_thread(void* arg)
     MediaPlayerContext* ctx = (MediaPlayerContext*)arg;
     MEDIA_INFO("ctx %p create player thread.\n", ctx);
     PlayerCmd* msg;
-    uint64_t cnt = 1;
 
     while (1) {
         if (media_player_is_exit(ctx))
             break;
+
+        media_player_refill_dat(ctx);
 
         media_player_poll(ctx);
 
@@ -1870,9 +2119,7 @@ static void* media_player_thread(void* arg)
             media_player_proc_cmd(ctx, msg);
         }
 
-        if (media_player_dat_available(ctx) && media_player_proc_dat(ctx) >= 0) {
-            write(ctx->event_fd, &cnt, sizeof(cnt));
-        }
+        media_player_refill_dat(ctx);
 
         media_player_proc_avsync(ctx);
     }
@@ -1897,16 +2144,24 @@ static int media_player_open(MediaPlayerContext* ctx, const char* name)
 
     strlcpy(ctx->name, name, sizeof(ctx->name));
 
-    media_player_ctx_init(ctx);
+    ret = media_player_ctx_init(ctx);
+    if (ret < 0) {
+        MEDIA_ERR("ctx %p init player context failed %d\n", ctx, ret);
+        goto out;
+    }
 
-    audio_graph_open(&ctx->audio_output, ctx->name);
-    if (ctx->audio_output == NULL) {
-        MEDIA_ERR("ctx %p open audio output failed\n", ctx);
+    ret = audio_graph_open(&ctx->audio_output, ctx->name);
+    if (ret < 0 || ctx->audio_output == NULL) {
+        MEDIA_ERR("ctx %p open audio output failed ret=%d\n", ctx, ret);
+        if (ret >= 0)
+            ret = -EINVAL;
         goto out;
     }
 
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, CONFIG_MEDIA_PLAYER_STACKSIZE);
+    pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
+    pthread_attr_setschedpolicy(&attr, SCHED_FIFO);
     param.sched_priority = CONFIG_MEDIA_PLAYER_PRIORITY;
     pthread_attr_setschedparam(&attr, &param);
     ret = pthread_create(&thread, &attr, media_player_thread, ctx);
@@ -1922,7 +2177,28 @@ static int media_player_open(MediaPlayerContext* ctx, const char* name)
     return 0;
 
 out:
-    audio_graph_close(&ctx->audio_output);
+    if (ctx->audio_output)
+        audio_graph_close(&ctx->audio_output);
+
+    if (ctx->tran_fd > 0) {
+        close(ctx->tran_fd);
+        ctx->tran_fd = -EPERM;
+    }
+
+    ctx->offset = 0;
+
+    if (ctx->global_opts)
+        av_dict_free(&ctx->global_opts);
+
+    media_player_notify_finalize(ctx);
+
+    if (ctx->event_fd >= 0) {
+        close(ctx->event_fd);
+        ctx->event_fd = -1;
+    }
+
+    media_parcel_deinit(&ctx->parcel);
+    pthread_mutex_destroy(&ctx->mutex);
     ctx->state = MEDIA_PLAYER_STATE_IDLE;
     return ret;
 }
@@ -1959,6 +2235,10 @@ static int media_player_handler(MediadPlugin* handle, struct media_server_conn* 
             ret = av_dict_parse_string(&ctx->global_opts, options, "=", ":", 0);
             if (ret < 0) {
                 MEDIA_ERR("parse global options failed %d\n", ret);
+                if (ctx->global_opts)
+                    av_dict_free(&ctx->global_opts);
+                close(ctx->tran_fd);
+                ctx->tran_fd = -EPERM;
                 return ret;
             }
         }

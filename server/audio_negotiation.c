@@ -385,6 +385,29 @@ static void audio_debug_print_formats_config(AVFilterFormatsConfig* config, cons
 }
 #endif
 
+static int audio_get_route_map(AVFilterContext* ctx, int* map, int map_count)
+{
+    int ret;
+
+    if (!ctx || !map || map_count <= 0 || map_count > MAX_LINKS) {
+        if (ctx && map_count > MAX_LINKS) {
+            MEDIA_WARN("%s has too many outputs (%d), max %d\n",
+                ctx->name, map_count, MAX_LINKS);
+        }
+
+        return AVERROR(EINVAL);
+    }
+
+    ret = av_opt_get_array(ctx, "map_array", AV_OPT_SEARCH_CHILDREN,
+        0, map_count, AV_OPT_TYPE_INT, map);
+    if (ret < 0 && ctx->nb_outputs == 1) {
+        map[0] = ROUTE_ON;
+        return 0;
+    }
+
+    return ret;
+}
+
 static int audio_negotiate_formats_init(AVFilterContext* filter)
 {
     AVFilterContext* stack[MAX_LINKS];
@@ -407,10 +430,6 @@ static int audio_negotiate_formats_init(AVFilterContext* filter)
         || (filter->nb_inputs == 0)
         || (filter->nb_inputs > 0 && filter->nb_outputs > 0);
 
-    if (stack_size >= MAX_LINKS) {
-        MEDIA_ERR("Stack overflow in formats init\n");
-        return AVERROR(ENOMEM);
-    }
     stack[stack_size++] = filter;
 
     while (stack_size > 0) {
@@ -419,13 +438,11 @@ static int audio_negotiate_formats_init(AVFilterContext* filter)
         if (traverse_downstream) {
 
             // traverse downstream: current -> output -> dst
-            for (i = 0; i < current->nb_outputs; i++) {
+            for (i = 0; i < current->nb_outputs && i < MAX_LINKS; i++) {
                 link = current->outputs[i];
 
                 memset(map, 0, sizeof(map));
-                if (av_opt_get_array(current, "map_array", AV_OPT_SEARCH_CHILDREN,
-                        0, current->nb_outputs, AV_OPT_TYPE_INT, map)
-                    < 0)
+                if (audio_get_route_map(current, map, current->nb_outputs) < 0)
                     MEDIA_WARN("Failed to get map array for %s\n", current->name);
 
                 if (map[i] != ROUTE_ON)
@@ -457,15 +474,19 @@ static int audio_negotiate_formats_init(AVFilterContext* filter)
                 if (!link || !link->src)
                     continue;
 
-                for (j = 0; j < link->src->nb_outputs; j++) {
+                for (j = 0; j < link->src->nb_outputs && j < MAX_LINKS; j++) {
                     if (link->src->outputs[j] == link)
                         break;
                 }
 
+                if (j >= link->src->nb_outputs || j >= MAX_LINKS) {
+                    MEDIA_WARN("Output index %d of %s exceeds max %d\n",
+                        j, link->src->name, MAX_LINKS);
+                    continue;
+                }
+
                 memset(map, 0, sizeof(map));
-                if (av_opt_get_array(link->src, "map_array", AV_OPT_SEARCH_CHILDREN,
-                        0, link->src->nb_outputs, AV_OPT_TYPE_INT, map)
-                    < 0)
+                if (audio_get_route_map(link->src, map, link->src->nb_outputs) < 0)
                     MEDIA_WARN("Failed to get map array for %s\n", link->src->name);
 
                 if (map[j] != ROUTE_ON) {
@@ -666,15 +687,14 @@ static int audio_negotiation_enabled_outputs(int enabled_count, AVFilterLink** e
     audio_reset_link_format(&osink_link);
     audio_reset_link_format(&osrc_link);
 
-    for (i = 0; i < enabled_count; i++) {
+    for (i = 0; i < enabled_count && i < MAX_LINKS; i++) {
         if (enabled_outputs[i]->dst && enabled_outputs[i]->dst->nb_outputs > 0) {
             memset(dst_map, 0, sizeof(dst_map));
-            if (av_opt_get_array(enabled_outputs[i]->dst, "map_array", AV_OPT_SEARCH_CHILDREN,
-                    0, enabled_outputs[i]->dst->nb_outputs, AV_OPT_TYPE_INT, dst_map)
-                < 0)
+            if (audio_get_route_map(enabled_outputs[i]->dst, dst_map,
+                    enabled_outputs[i]->dst->nb_outputs) < 0)
                 MEDIA_WARN("Failed to get map array for %s.\n", enabled_outputs[i]->dst->name);
 
-            for (j = 0; j < enabled_outputs[i]->dst->nb_outputs; j++) {
+            for (j = 0; j < enabled_outputs[i]->dst->nb_outputs && j < MAX_LINKS; j++) {
                 if (dst_map[j] != ROUTE_ON)
                     continue;
 
@@ -719,6 +739,10 @@ static int audio_negotiation_enabled_outputs(int enabled_count, AVFilterLink** e
                 audio_reset_link_format(&osink_link);
             }
         } else {
+            if (!enabled_outputs[i]->dst) {
+                MEDIA_WARN("Enabled output %d has no sink filter\n", i);
+                continue;
+            }
 
             if (!audio_filter_is_started(enabled_outputs[i]->dst)) {
                 MEDIA_INFO("Skipping format setting for sink '%s' (started=false)\n",
@@ -754,12 +778,29 @@ static int audio_negotiation_enabled_outputs(int enabled_count, AVFilterLink** e
         ds_fmt != -1 ? av_get_sample_fmt_name(ds_fmt) : "any",
         ds_rate, ds_ch);
 
-    for (i = 0; i < enabled_count; i++) {
-        memset(dst_map, 0, sizeof(dst_map));
-        av_opt_get_array(enabled_outputs[i]->dst, "map_array", AV_OPT_SEARCH_CHILDREN,
-            0, enabled_outputs[i]->dst->nb_outputs, AV_OPT_TYPE_INT, dst_map);
+    if (sr_ch <= 0) {
+        MEDIA_WARN("Invalid negotiated source channels %d, fallback to 1\n",
+            sr_ch);
+        sr_ch = 1;
+    }
 
-        for (j = 0; j < enabled_outputs[i]->dst->nb_outputs; j++) {
+    if (ds_ch <= 0) {
+        MEDIA_WARN("Invalid negotiated sink channels %d, fallback to 1\n",
+            ds_ch);
+        ds_ch = 1;
+    }
+
+    for (i = 0; i < enabled_count && i < MAX_LINKS; i++) {
+        if (!enabled_outputs[i]->dst) {
+            MEDIA_WARN("Enabled output %d has no sink filter\n", i);
+            continue;
+        }
+
+        memset(dst_map, 0, sizeof(dst_map));
+        audio_get_route_map(enabled_outputs[i]->dst, dst_map,
+            enabled_outputs[i]->dst->nb_outputs);
+
+        for (j = 0; j < enabled_outputs[i]->dst->nb_outputs && j < MAX_LINKS; j++) {
             if (dst_map[j] != ROUTE_ON)
                 continue;
 
@@ -834,13 +875,11 @@ static void audio_negotiate_src(AVFilterContext* filter)
             continue;
 
         memset(map, 0, sizeof(map));
-        if (av_opt_get_array(src, "map_array", AV_OPT_SEARCH_CHILDREN,
-                0, src->nb_outputs, AV_OPT_TYPE_INT, map)
-            < 0)
+        if (audio_get_route_map(src, map, src->nb_outputs) < 0)
             MEDIA_WARN("Failed to get map array for src %s\n", src->name);
 
         enabled_count = 0;
-        for (i = 0; i < src->nb_outputs; i++) {
+        for (i = 0; i < src->nb_outputs && i < MAX_LINKS; i++) {
             if (map[i] != ROUTE_ON)
                 continue;
 
@@ -865,9 +904,14 @@ int audio_negotiation_trigger(AVFilterContext* filter)
 {
     int ret;
 
+    if (!filter)
+        return AVERROR(EINVAL);
+
     ret = audio_negotiate_formats_init(filter);
-    if (ret < 0)
+    if (ret < 0) {
         MEDIA_ERR("%s negotiate formats init failed %d.", filter->name, ret);
+        return ret;
+    }
 
     audio_negotiate_src(filter);
 

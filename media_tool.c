@@ -48,6 +48,7 @@
 #define MEDIATOOL_MAX_CHAIN 16
 #define MEDIATOOL_MAX_ARGC 16
 #define MEDIATOOL_MAX_SIZE 2048
+#define MEDIATOOL_FILE_BUFFER_SIZE 8192
 #define MEDIATOOL_PLAYER 1
 #define MEDIATOOL_RECORDER 2
 #define MEDIATOOL_CONTROLLER 3
@@ -621,6 +622,9 @@ static void mediatool_uv_take_picture_complete_cb(void* cookie, int ret)
 
 static void mediatool_uv_common_close_handler(mediatool_chain_t* chain)
 {
+    chain->direct = false;
+    chain->direct_connect = false;
+
     if (chain->fd > 0) {
         close(chain->fd);
         chain->fd = -1;
@@ -781,13 +785,17 @@ static void mediatool_uv_player_connection_cb(void* cookie, int ret, void* obj)
 
 static void mediatool_common_stop_thread(mediatool_chain_t* chain)
 {
+    chain->direct_connect = false;
+
     if (chain->thread) {
         pthread_join(chain->thread, NULL);
-        free(chain->buf);
-
         chain->thread = 0;
-        chain->buf = NULL;
     }
+
+    free(chain->buf);
+    chain->buf = NULL;
+
+    chain->direct = false;
 
     if (chain->fd > 0) {
         close(chain->fd);
@@ -803,8 +811,7 @@ static int mediatool_common_stop_inner(mediatool_chain_t* chain)
     case MEDIATOOL_PLAYER:
         if (chain->direct) {
             chain->direct_connect = false;
-            pthread_kill(chain->thread, SIGUSR1);
-            pthread_join(chain->thread, NULL);
+            mediatool_common_stop_thread(chain);
         }
 
         ret = media_player_stop(chain->handle);
@@ -813,9 +820,9 @@ static int mediatool_common_stop_inner(mediatool_chain_t* chain)
     case MEDIATOOL_RECORDER:
         if (chain->direct) {
             chain->direct_connect = false;
-            pthread_kill(chain->thread, SIGUSR1);
-            pthread_join(chain->thread, NULL);
+            mediatool_common_stop_thread(chain);
         }
+
         ret = media_recorder_stop(chain->handle);
         break;
 
@@ -855,6 +862,7 @@ CMD1(player_open, string_t, stream_type)
         return -ENOMEM;
 
     mediatool->chain[i].id = i;
+    mediatool->chain[i].fd = -1;
     mediatool->chain[i].handle = media_player_open(stream_type);
     if (!mediatool->chain[i].handle) {
         printf("media_player_open error\n");
@@ -891,6 +899,7 @@ CMD1(recorder_open, string_t, stream_type)
         return -ENOMEM;
 
     mediatool->chain[i].id = i;
+    mediatool->chain[i].fd = -1;
     mediatool->chain[i].handle = media_recorder_open(stream_type);
     if (!mediatool->chain[i].handle) {
         printf("media_recorder_open error\n");
@@ -923,6 +932,7 @@ CMD1(session_open, string_t, stream_type)
         return -ENOMEM;
 
     mediatool->chain[i].id = i;
+    mediatool->chain[i].fd = -1;
     mediatool->chain[i].handle = media_session_open(stream_type);
     if (!mediatool->chain[i].handle) {
         printf("media_session_open error\n");
@@ -1119,9 +1129,9 @@ CMD1(reset, int, id)
     case MEDIATOOL_PLAYER:
         if (mediatool->chain[id].direct) {
             mediatool->chain[id].direct_connect = false;
-            pthread_kill(mediatool->chain[id].thread, SIGUSR1);
-            pthread_join(mediatool->chain[id].thread, NULL);
+            mediatool_common_stop_thread(&mediatool->chain[id]);
         }
+
         ret = media_player_reset(mediatool->chain[id].handle);
         mediatool_common_stop_thread(&mediatool->chain[id]);
         break;
@@ -1129,9 +1139,9 @@ CMD1(reset, int, id)
     case MEDIATOOL_RECORDER:
         if (mediatool->chain[id].direct) {
             mediatool->chain[id].direct_connect = false;
-            pthread_kill(mediatool->chain[id].thread, SIGUSR1);
-            pthread_join(mediatool->chain[id].thread, NULL);
+            mediatool_common_stop_thread(&mediatool->chain[id]);
         }
+
         ret = media_recorder_reset(mediatool->chain[id].handle);
         mediatool_common_stop_thread(&mediatool->chain[id]);
         break;
@@ -1164,24 +1174,47 @@ static ssize_t mediatool_process_data(int fd, bool player,
 
     fds[0].fd = fd;
     fds[0].events = event;
-    ret = poll(fds, 1, -1);
+    fds[0].revents = 0;
+    ret = poll(fds, 1, 100);
 
-    if (ret < 0)
+    if (ret < 0) {
+        if (errno == EINTR)
+            return -EAGAIN;
         return -errno;
+    }
+    else if (ret == 0)
+        return -EAGAIN;
 
-    if (player)
-        return send(fd, data, len, 0);
-    else
-        return recv(fd, data, len, 0);
+    if (fds[0].revents & event) {
+        if (player)
+            ret = send(fd, data, len, 0);
+        else
+            ret = recv(fd, data, len, 0);
+
+        if (ret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK ||
+            errno == EINTR))
+            return -EAGAIN;
+
+        return ret;
+    }
+
+    if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL))
+        return -EPIPE;
+
+    return -EAGAIN;
 }
 
 static void* mediatool_buffer_thread(void* arg)
 {
     mediatool_chain_t* chain = arg;
+    struct sched_param param;
     int act, ret, fd = 0;
     char* tmp;
 
     printf("%s, start, line %d\n", __func__, __LINE__);
+
+    param.sched_priority = CONFIG_MEDIA_TOOL_PRIORITY;
+    pthread_setschedparam(pthread_self(), SCHED_RR, &param);
 
     if (chain->direct) {
         if (chain->type == MEDIATOOL_PLAYER)
@@ -1197,9 +1230,41 @@ static void* mediatool_buffer_thread(void* arg)
     }
 
     if (chain->type == MEDIATOOL_PLAYER) {
+        struct pollfd pfd;
+
         while (1) {
+            if (chain->direct && !chain->direct_connect)
+                goto out;
+
+            pfd.fd = chain->fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            act = poll(&pfd, 1, 100);
+            if (act < 0) {
+                if (errno == EINTR)
+                    continue;
+
+                printf("%s, file poll error ret %d errno %d, line %d\n",
+                    __func__, act, errno, __LINE__);
+                goto out;
+            } else if (act == 0) {
+                continue;
+            } else if (pfd.revents & (POLLERR | POLLNVAL)) {
+                printf("%s, file poll revent 0x%x, line %d\n",
+                    __func__, pfd.revents, __LINE__);
+                goto out;
+            }
+
             act = read(chain->fd, chain->buf, chain->size);
-            assert(act >= 0);
+            if (act < 0) {
+                if (errno == EINTR || errno == EAGAIN)
+                    continue;
+
+                printf("%s, file read error ret %d errno %d, line %d\n",
+                    __func__, act, errno, __LINE__);
+                goto out;
+            }
+
             if (act == 0) {
                 media_player_close_socket(chain->handle);
                 break;
@@ -1207,16 +1272,17 @@ static void* mediatool_buffer_thread(void* arg)
 
             tmp = chain->buf;
             while (act > 0) {
+                if (chain->direct && !chain->direct_connect)
+                    goto out;
+
                 if (chain->direct) {
-                    if (!chain->direct_connect)
-                        goto out;
                     ret = mediatool_process_data(fd, true, tmp, act);
                 } else
                     ret = media_player_write_data(chain->handle, tmp, act);
 
                 if (ret == 0) {
                     break;
-                } else if (ret < 0 && errno == EAGAIN) {
+                } else if (ret < 0 && (ret == -EAGAIN || errno == EAGAIN)) {
                     continue;
                 } else if (ret < 0) {
                     printf("%s, error ret %d errno %d, line %d\n", __func__, ret, errno, __LINE__);
@@ -1239,15 +1305,30 @@ static void* mediatool_buffer_thread(void* arg)
             if (ret == 0) {
                 media_recorder_close_socket(chain->handle);
                 break;
-            } else if (ret < 0 && errno == EAGAIN) {
+            } else if (ret < 0 && (ret == -EAGAIN || errno == EAGAIN)) {
+                continue;
+            } else if (ret < 0 && (ret == -EINTR || errno == EINTR)) {
                 continue;
             }
 
             if (ret <= 0)
                 goto out;
 
-            act = write(chain->fd, chain->buf, ret);
-            assert(act == ret);
+            tmp = chain->buf;
+            while (ret > 0) {
+                act = write(chain->fd, tmp, ret);
+                if (act <= 0) {
+                    if (act < 0 && (errno == EINTR || errno == EAGAIN))
+                        continue;
+
+                    printf("%s, file write error ret %d errno %d, line %d\n",
+                        __func__, act, errno, __LINE__);
+                    goto out;
+                }
+
+                tmp += act;
+                ret -= act;
+            }
         }
     }
 
@@ -1330,7 +1411,7 @@ CMD4(prepare, int, id, string_t, mode, string_t, path, string_t, options)
 
     if (!async_mode && !url_mode) {
         mediatool->chain[id].direct = direct;
-        mediatool->chain[id].size = 512;
+        mediatool->chain[id].size = MEDIATOOL_FILE_BUFFER_SIZE;
         mediatool->chain[id].buf = malloc(mediatool->chain[id].size);
         assert(mediatool->chain[id].buf);
 
@@ -1351,6 +1432,8 @@ err:
         close(mediatool->chain[id].fd);
         mediatool->chain[id].fd = -1;
     }
+    free(mediatool->chain[id].buf);
+    mediatool->chain[id].buf = NULL;
     return ret;
 }
 
@@ -1733,6 +1816,9 @@ CMD3(playdtmf, int, id, string_t, mode, string_t, dial_number)
 {
     bool direct = false;
     short int* buffer;
+    char* p;
+    int left;
+    int sent;
     int buffer_size;
     int ret;
     int fd;
@@ -1760,7 +1846,14 @@ CMD3(playdtmf, int, id, string_t, mode, string_t, dial_number)
     if (ret < 0)
         goto out;
 
+    ret = media_player_start(mediatool->chain[id].handle);
+    if (ret < 0)
+        goto out;
+
     if (direct) {
+        p = (char*)buffer;
+        left = buffer_size;
+
         fd = media_player_get_socket(mediatool->chain[id].handle);
         if (fd < 0)
             goto out;
@@ -1768,9 +1861,23 @@ CMD3(playdtmf, int, id, string_t, mode, string_t, dial_number)
         if (fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK) < 0)
             goto out;
 
-        ret = mediatool_process_data(fd, true, buffer, buffer_size);
-    } else
+        ret = buffer_size;
+        while (left > 0) {
+            sent = mediatool_process_data(fd, true, p, left);
+
+            if (sent == -EAGAIN)
+                continue;
+            if (sent <= 0) {
+                ret = sent;
+                break;
+            }
+
+            p += sent;
+            left -= sent;
+        }
+    } else {
         ret = media_player_write_data(mediatool->chain[id].handle, buffer, buffer_size);
+    }
 
     if (ret == buffer_size) {
         media_player_close_socket(mediatool->chain[id].handle);
@@ -2077,6 +2184,7 @@ static int mediatool_cmd_help(const mediatool_cmd_t cmds[])
 CMD1(uv_player_open, string_t, stream_type)
 {
     long int i;
+    void* handle;
 
     for (i = 0; i < MEDIATOOL_MAX_CHAIN; i++) {
         if (!mediatool->chain[i].handle)
@@ -2087,8 +2195,9 @@ CMD1(uv_player_open, string_t, stream_type)
         return -ENOMEM;
 
     mediatool->chain[i].id = i;
-    mediatool->chain[i].handle = media_uv_player_open(&mediatool->loop, stream_type,
+    handle = media_uv_player_open(&mediatool->loop, stream_type,
         mediatool_uv_common_open_cb, &mediatool->chain[i]);
+    mediatool->chain[i].handle = handle;
     if (!mediatool->chain[i].handle)
         goto err;
 
@@ -2551,7 +2660,6 @@ static void* mediatool_uvloop_thread(void* arg)
     if (ret < 0)
         goto out;
 
-    printf("[%s][%d] running\n", __func__, __LINE__);
     while (1) {
         ret = uv_run(&mediatool->loop, UV_RUN_DEFAULT);
         if (ret == 0)
@@ -2560,26 +2668,30 @@ static void* mediatool_uvloop_thread(void* arg)
 
 out:
     ret = uv_loop_close(&mediatool->loop);
-    printf("[%s][%d] out:%d\n", __func__, __LINE__, ret);
     return NULL;
 }
 
 int main(int argc, char* argv[])
 {
-    mediatool_t mediatool;
+    mediatool_t* mediatool;
     pthread_attr_t attr;
     char* buffer = NULL;
     pthread_t thread;
     size_t len = 0;
     ssize_t n;
     int ret;
+    int thread_started = 0;
 
-    memset(&mediatool, 0, sizeof(mediatool));
+    mediatool = calloc(1, sizeof(*mediatool));
+    if (!mediatool) {
+        return -ENOMEM;
+    }
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, CONFIG_MEDIA_TOOL_STACKSIZE);
-    ret = pthread_create(&thread, &attr, mediatool_uvloop_thread, &mediatool);
-    if (ret < 0)
+    ret = pthread_create(&thread, &attr, mediatool_uvloop_thread, mediatool);
+    if (ret != 0)
         goto out;
+    thread_started = 1;
 
     usleep(1000); /* let uvloop run. */
     while (1) {
@@ -2603,7 +2715,7 @@ int main(int argc, char* argv[])
             continue;
         }
 
-        uv_async_queue_send(&mediatool.asyncq, buffer);
+        uv_async_queue_send(&mediatool->asyncq, buffer);
         if (!strcmp(buffer, "q"))
             break;
 
@@ -2611,13 +2723,15 @@ int main(int argc, char* argv[])
     }
 
 out:
-    pthread_join(thread, NULL);
+    if (thread_started)
+        pthread_join(thread, NULL);
+    free(mediatool);
     return 0;
 }
 #else /* CONFIG_LIBUV_EXTENSION */
 int main(int argc, char* argv[])
 {
-    mediatool_t mediatool;
+    mediatool_t* mediatool;
     char* buffer = NULL;
     size_t len = 0;
     ssize_t n;
@@ -2625,7 +2739,10 @@ int main(int argc, char* argv[])
 
     (void)argc;
     (void)argv;
-    memset(&mediatool, 0, sizeof(mediatool));
+    mediatool = calloc(1, sizeof(*mediatool));
+    if (!mediatool) {
+        return -ENOMEM;
+    }
 
     while (1) {
         printf("mediatool> ");
@@ -2648,7 +2765,7 @@ int main(int argc, char* argv[])
             continue;
         }
 
-        ret = mediatool_execute(&mediatool, buffer);
+        ret = mediatool_execute(mediatool, buffer);
 
         if (ret < 0) {
             printf("Bye-Bye!\n");
@@ -2657,6 +2774,7 @@ int main(int argc, char* argv[])
     }
 
     free(buffer);
+    free(mediatool);
     return 0;
 }
 
