@@ -691,7 +691,8 @@ static int audio_negotiation_enabled_outputs(int enabled_count, AVFilterLink** e
         if (enabled_outputs[i]->dst && enabled_outputs[i]->dst->nb_outputs > 0) {
             memset(dst_map, 0, sizeof(dst_map));
             if (audio_get_route_map(enabled_outputs[i]->dst, dst_map,
-                    enabled_outputs[i]->dst->nb_outputs) < 0)
+                    enabled_outputs[i]->dst->nb_outputs)
+                < 0)
                 MEDIA_WARN("Failed to get map array for %s.\n", enabled_outputs[i]->dst->name);
 
             for (j = 0; j < enabled_outputs[i]->dst->nb_outputs && j < MAX_LINKS; j++) {

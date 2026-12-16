@@ -49,11 +49,11 @@
  ****************************************************************************/
 
 #ifndef CONFIG_MEDIA_GRAPH_SIZE_MAX
-#  define CONFIG_MEDIA_GRAPH_SIZE_MAX 1024
+#define CONFIG_MEDIA_GRAPH_SIZE_MAX 1024
 #endif
 
 #ifndef CONFIG_MEDIA_SERVER_CONFIG_PATH
-#  define CONFIG_MEDIA_SERVER_CONFIG_PATH "/etc/media/"
+#define CONFIG_MEDIA_SERVER_CONFIG_PATH "/etc/media/"
 #endif
 
 #define MAX_GRAPH_SIZE CONFIG_MEDIA_GRAPH_SIZE_MAX
@@ -341,6 +341,17 @@ static int audio_graph_load(MediaGraphPriv* priv, char* conf)
             if (!config_end)
                 break;
             current = config_end + strlen(SUBGRAPH_PARSER_FLAGS);
+        }
+    }
+
+    for (fd = 0; fd < priv->graph->nb_filters; fd++) {
+        AVFilterContext* filter = priv->graph->filters[fd];
+
+        if (filter->nb_outputs > MAX_LINKS) {
+            MEDIA_ERR("%s, filter %s has %u outputs, maximum is %d\n",
+                __func__, filter->name, filter->nb_outputs, MAX_LINKS);
+            ret = -EINVAL;
+            goto out;
         }
     }
 
@@ -1051,7 +1062,7 @@ int audio_graph_start(AVFilterContext* src, int format, int sample_rate, int cha
     }
 
     MEDIA_INFO("graph start src=%s fmt=%d rate=%d ch=%d\n",
-               src->name, format, sample_rate, channels);
+        src->name, format, sample_rate, channels);
 
     return 0;
 }

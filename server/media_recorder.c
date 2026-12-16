@@ -687,8 +687,10 @@ static int media_recorder_on_event_cb(void* udata, int evt, int64_t args)
 
     if (evt < 0) {
         MEDIA_INFO("ctx %p received unlink event form audio_input.\n", ctx);
-        media_recorder_set_audio_input_state(ctx, 0);
+        pthread_mutex_lock(&ctx->mutex);
+        ctx->audio_input_state = 0;
         write(ctx->event_fd, &cnt, sizeof(cnt));
+        pthread_mutex_unlock(&ctx->mutex);
         return 0;
     }
 
@@ -706,13 +708,14 @@ static int media_recorder_on_event_cb(void* udata, int evt, int64_t args)
     return 0;
 }
 
-static void media_recorder_close_muxer(MediaRecorderContext* ctx)
+static int media_recorder_close_muxer(MediaRecorderContext* ctx)
 {
+    int ret = 0;
     int i;
 
     if (ctx->format_ctx) {
         if (ctx->header_written)
-            av_write_trailer(ctx->format_ctx);
+            ret = av_write_trailer(ctx->format_ctx);
 
         if (ctx->format_ctx->pb)
             avio_closep(&ctx->format_ctx->pb);
@@ -735,6 +738,8 @@ static void media_recorder_close_muxer(MediaRecorderContext* ctx)
 
     MEDIA_INFO("ctx %p recorder last position %" PRIu32 ".\n", ctx, ctx->current_ms);
     ctx->current_ms = 0;
+
+    return ret;
 }
 
 static void media_recorder_conn_close(MediaRecorderContext* ctx)
@@ -748,13 +753,15 @@ static void media_recorder_conn_close(MediaRecorderContext* ctx)
 
 static int media_recorder_clean(MediaRecorderContext* ctx)
 {
+    int ret = 0;
+
     if (ctx->state != MEDIA_RECORDER_STATE_STOPPED) {
-        media_recorder_close_muxer(ctx);
+        ret = media_recorder_close_muxer(ctx);
         ctx->state = MEDIA_RECORDER_STATE_STOPPED;
-        media_recorder_event_cb(ctx, MEDIA_EVENT_STOPPED, 0, NULL);
+        media_recorder_event_cb(ctx, MEDIA_EVENT_STOPPED, ret, NULL);
     }
 
-    return 0;
+    return ret;
 }
 
 static int media_recorder_interrupt(void* opaque)
@@ -1012,12 +1019,15 @@ static int media_recorder_stop(MediaRecorderContext* ctx)
                 MEDIA_WARN("ctx %p audio input unlink timeout\n", ctx);
                 first_err = AVERROR(ETIMEDOUT);
                 can_drain = false;
-                media_recorder_set_audio_input_state(ctx, 0);
             }
         }
 
-        MEDIA_INFO("ctx %p audio input unlinked, queued=%d\n",
-            ctx, media_recorder_queue_cnt(ctx, ctx->audio_idx));
+        if (media_recorder_get_audio_input_state(ctx))
+            MEDIA_WARN("ctx %p audio input unlink still pending, queued=%d\n",
+                ctx, media_recorder_queue_cnt(ctx, ctx->audio_idx));
+        else
+            MEDIA_INFO("ctx %p audio input unlinked, queued=%d\n",
+                ctx, media_recorder_queue_cnt(ctx, ctx->audio_idx));
     }
 
     if (ctx->state == MEDIA_RECORDER_STATE_PREPARED || ctx->state == MEDIA_RECORDER_STATE_COMPLETED)
@@ -1136,6 +1146,12 @@ static int media_recorder_prepare(MediaRecorderContext* ctx, const char* filenam
 
     if (ctx->state != MEDIA_RECORDER_STATE_STOPPED)
         goto out;
+
+    if (media_recorder_get_audio_input_state(ctx)) {
+        MEDIA_WARN("ctx %p previous audio input unlink is still pending\n", ctx);
+        ret = AVERROR(EBUSY);
+        goto out;
+    }
 
     if (ctx->global_opts)
         av_dict_copy(&ctx->format_opt, ctx->global_opts, AV_DICT_DONT_OVERWRITE);

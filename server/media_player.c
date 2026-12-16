@@ -628,8 +628,7 @@ static int media_player_queue_push(MediaPlayerContext* ctx, int idx, AVFrame* fr
         && ctx->audio_stream != NULL) {
         if (queued_cnt >= ctx->streams[idx]->nb_queue_max) {
             if (ctx->audio_output_state & MEDIA_AUDIO_OUTPUT_STARTING) {
-                ctx->audio_output_state &= ~(MEDIA_AUDIO_OUTPUT_STARTING |
-                                             MEDIA_AUDIO_OUTPUT_XRUN);
+                ctx->audio_output_state &= ~(MEDIA_AUDIO_OUTPUT_STARTING | MEDIA_AUDIO_OUTPUT_XRUN);
                 ret = media_player_start_audio(ctx);
                 audio_triggered = true;
             } else if (ctx->audio_output_state & MEDIA_AUDIO_OUTPUT_XRUN) {
@@ -640,8 +639,7 @@ static int media_player_queue_push(MediaPlayerContext* ctx, int idx, AVFrame* fr
                 ret = media_player_resume_audio(ctx, true);
                 audio_triggered = true;
             }
-        } else if (queued_cnt >=
-            media_player_audio_xrun_resume_threshold(ctx->audio_stream)) {
+        } else if (queued_cnt >= media_player_audio_xrun_resume_threshold(ctx->audio_stream)) {
             if (ctx->audio_output_state & MEDIA_AUDIO_OUTPUT_XRUN) {
                 ctx->audio_output_state &= ~MEDIA_AUDIO_OUTPUT_XRUN;
                 MEDIA_INFO("player %s resume, q:%d/%d aframe:%" PRIu32 ".",
@@ -699,8 +697,7 @@ static int media_player_dec_frame(MediaPlayerContext* ctx, int idx, AVFrame** of
 
     ret = avcodec_receive_frame(ctx->streams[idx]->codec_ctx, frame);
     if (ret < 0) {
-        if (ret != AVERROR(EAGAIN) && ret != AVERROR_EOF &&
-            ctx->streams[idx]->type == AVMEDIA_TYPE_AUDIO) {
+        if (ret != AVERROR(EAGAIN) && ret != AVERROR_EOF && ctx->streams[idx]->type == AVMEDIA_TYPE_AUDIO) {
             MEDIA_ERR("audio receive_frame ret=%d codec=%s fmt=%s rate=%d ch=%d max_samples=%" PRId64 " thread=%d frame_size=%d\n",
                 ret,
                 avcodec_get_name(ctx->streams[idx]->codec_ctx->codec_id),
@@ -916,8 +913,7 @@ static int media_player_init_stream(MediaPlayerContext* ctx)
         stream_out->type = stream->codecpar->codec_type;
         stream_out->index = i;
 
-        if ((tag = av_dict_get(ctx->format_opt, "datqmax", NULL, 0)) ||
-            (tag = av_dict_get(ctx->global_opts, "datqmax", NULL, 0))) {
+        if ((tag = av_dict_get(ctx->format_opt, "datqmax", NULL, 0)) || (tag = av_dict_get(ctx->global_opts, "datqmax", NULL, 0))) {
             long val = strtol(tag->value, NULL, 0);
 
             if (val > 0 && val <= INT_MAX) {
@@ -1183,8 +1179,7 @@ static int media_player_proc_dat(MediaPlayerContext* ctx)
     } else if (ret == AVERROR_EOF) {
         pthread_mutex_lock(&ctx->mutex);
         if (ctx->audio_output_state & MEDIA_AUDIO_OUTPUT_STARTING) {
-            ctx->audio_output_state &= ~(MEDIA_AUDIO_OUTPUT_STARTING |
-                                         MEDIA_AUDIO_OUTPUT_XRUN);
+            ctx->audio_output_state &= ~(MEDIA_AUDIO_OUTPUT_STARTING | MEDIA_AUDIO_OUTPUT_XRUN);
             ret = media_player_start_audio(ctx);
             if (ret >= 0)
                 ctx->audio_output_state |= MEDIA_AUDIO_OUTPUT_STARTED;

@@ -49,6 +49,7 @@
 #define MEDIATOOL_MAX_ARGC 16
 #define MEDIATOOL_MAX_SIZE 2048
 #define MEDIATOOL_FILE_BUFFER_SIZE 8192
+#define MEDIATOOL_DTMF_MAX_RETRIES 50
 #define MEDIATOOL_PLAYER 1
 #define MEDIATOOL_RECORDER 2
 #define MEDIATOOL_CONTROLLER 3
@@ -1181,8 +1182,7 @@ static ssize_t mediatool_process_data(int fd, bool player,
         if (errno == EINTR)
             return -EAGAIN;
         return -errno;
-    }
-    else if (ret == 0)
+    } else if (ret == 0)
         return -EAGAIN;
 
     if (fds[0].revents & event) {
@@ -1191,8 +1191,7 @@ static ssize_t mediatool_process_data(int fd, bool player,
         else
             ret = recv(fd, data, len, 0);
 
-        if (ret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK ||
-            errno == EINTR))
+        if (ret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
             return -EAGAIN;
 
         return ret;
@@ -1819,6 +1818,7 @@ CMD3(playdtmf, int, id, string_t, mode, string_t, dial_number)
     char* p;
     int left;
     int sent;
+    int retries = 0;
     int buffer_size;
     int ret;
     int fd;
@@ -1865,13 +1865,21 @@ CMD3(playdtmf, int, id, string_t, mode, string_t, dial_number)
         while (left > 0) {
             sent = mediatool_process_data(fd, true, p, left);
 
-            if (sent == -EAGAIN)
+            if (sent == -EAGAIN) {
+                if (++retries >= MEDIATOOL_DTMF_MAX_RETRIES) {
+                    ret = -ETIMEDOUT;
+                    break;
+                }
+
                 continue;
+            }
+
             if (sent <= 0) {
                 ret = sent;
                 break;
             }
 
+            retries = 0;
             p += sent;
             left -= sent;
         }
